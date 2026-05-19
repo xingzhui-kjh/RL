@@ -205,18 +205,29 @@ def get_center_index(center_id):
     return int(center_id) // 100 - 1
 
 class RLInterface:
-    def __init__(self, env):
+    def __init__(self, env, total_tasks_hint=50):
         self.env = env
         self.request_queue = simpy.Store(env)
         self.current_action_event = None
         self.done = False
-        # 任务完成后写入 (task_id, 'pre'/'sch') -> credit 金额
-        self.task_credit = {}
+        # 拆分 pre/sch 的 credit 字典 —— 让两个 agent 拿到不同的、各自能影响的信号
+        # pre 决定数据放在哪里(影响 submit -> entered_execute 之间的时间)
+        # sch 决定真正执行在哪里(影响 entered_execute -> end 之间的时间)
+        self.task_credit_pre = {}
+        self.task_credit_sch = {}
         # 顺序记录每次返回给 RL 的决策 (task_id, agent_type) — 训练侧用它把 credit 反向分发到 step
         self.decision_history = []
+        # 暴露给 build_state 用,用于计算仿真进度类特征
+        self.total_tasks_hint = max(total_tasks_hint, 1)
 
-def build_state(task, centers, global_state, all_tasks):
-    # 对各特征做归一化,避免 logits 数量级爆炸导致 softmax 一开始就饱和
+def build_state(task, centers, global_state, all_tasks, env=None, rl_intf=None,
+                total_tasks=50, sim_time_scale=10000.0):
+    """构造 20 维归一化状态:
+      [0:4]   当前任务特征
+      [4:16]  6 个中心剩余 cpu/mem
+      [16:20] 全局进度特征 (sim_time, pending_adjust, pending_execute, done_ratio)
+        —— 关键:让 critic 能区分早/晚期状态(否则它只能学一个常数 baseline)。
+    """
     state = []
     # [task_cpu, task_mem, task_data, task_dur]
     state.extend([
@@ -233,6 +244,19 @@ def build_state(task, centers, global_state, all_tasks):
             center.remaining_cpu_count / 2000.0,       # 中心 cpu (容量 500~2000 → 0~1)
             center.remaining_memory / 20.0,            # 中心 mem (容量 10~20 → 0~1)
         ])
+
+    # ---- 全局进度特征 ----
+    sim_now = float(env.now) if env is not None else 0.0
+    pending_adjust = len(global_state.get('pending_adjust', ())) if isinstance(global_state, dict) else 0
+    pending_execute = len(global_state.get('pending_execute', ())) if isinstance(global_state, dict) else 0
+    done_count = sum(1 for t in all_tasks if getattr(t, 'end_time', 0) > 0)
+    total = max(total_tasks, 1)
+    state.extend([
+        sim_now / sim_time_scale,                      # 仿真时间归一化 (~0~1.5)
+        pending_adjust / total,                        # 当前等待 adjust 比例
+        pending_execute / total,                       # 当前等待 execute 比例
+        done_count / total,                            # 已完成任务比例
+    ])
     return np.array(state, dtype=np.float32)
 
 def pre_schedule_decision_rl(env, task, datas, centers, links, global_state, tasks, rl_intf, method="RL"):
@@ -243,7 +267,9 @@ def pre_schedule_decision_rl(env, task, datas, centers, links, global_state, tas
     is_hotspot = task.data_size > 1000 # dummy hotspot trigger
 
     if method == "RL" and is_hotspot:
-        state = build_state(task, centers, global_state, tasks)
+        state = build_state(task, centers, global_state, tasks,
+                            env=env, rl_intf=rl_intf,
+                            total_tasks=rl_intf.total_tasks_hint)
         action_event = env.event()
         yield rl_intf.request_queue.put(('pre', state, task.task_id, action_event))
         action = yield action_event
@@ -263,7 +289,9 @@ def pre_schedule_decision_rl(env, task, datas, centers, links, global_state, tas
     
 def Generating_adjustment_rl(env, task, datas, centers, links, global_state, tasks, rl_intf, method="RL"):
     if method == "RL":
-        state = build_state(task, centers, global_state, tasks)
+        state = build_state(task, centers, global_state, tasks,
+                            env=env, rl_intf=rl_intf,
+                            total_tasks=rl_intf.total_tasks_hint)
         action_event = env.event()
         yield rl_intf.request_queue.put(('sch', state, task.task_id, action_event))
         action = yield action_event
@@ -372,19 +400,22 @@ def task_process(env, task, datas, centers, links, network_mgr, task_events, glo
     task.end_time = env.now
     
     # === per-task reward shaping ===
-    # 任务完成后,把该任务的完整生命周期耗时记到 task_credit,
-    # 之后训练侧再按 decision_history 把 credit 准确归功到对应的 step。
+    # 改回"两个 agent 同时拿到完整任务耗时 credit"。
+    # 上一版尝试过把生命周期按阶段拆分给 pre/sch 各自一段(submit->execute 给 pre,
+    # execute->end 给 sch),实测 sch_seg ~= execution_time 远小于 pre_seg,导致
+    # sch agent 收到的信号弱 1~2 个数量级,策略学不动。
+    # 由于两个 actor 网络参数独立、动作空间独立,即使它们看到相同的 advantage 数值,
+    # 也会基于各自的 (state, action) 元组独立计算梯度,不会互相干扰。
     if method == "RL":
         duration = task.end_time - task.submit_time
-        # /5000 让单个任务的 credit ~ -1 量级,整 episode 总和 ~ -50 ~ -200,
-        # 与 critic 输出量级匹配,既不太小被噪声淹没,也不太大让 critic 拟合不上。
+        # /5000 让单个 credit ~ O(0.1~1),整 episode 总和 ~ -50~-200
         credit = -duration / 5000.0
         if getattr(task, 'pre_agent_used', False):
-            rl_intf.task_credit[(task.task_id, 'pre')] = (
-                rl_intf.task_credit.get((task.task_id, 'pre'), 0.0) + credit
+            rl_intf.task_credit_pre[task.task_id] = (
+                rl_intf.task_credit_pre.get(task.task_id, 0.0) + credit
             )
-        rl_intf.task_credit[(task.task_id, 'sch')] = (
-            rl_intf.task_credit.get((task.task_id, 'sch'), 0.0) + credit
+        rl_intf.task_credit_sch[task.task_id] = (
+            rl_intf.task_credit_sch.get(task.task_id, 0.0) + credit
         )
     
     if task.task_id in task_events:
@@ -428,7 +459,8 @@ class SimpyRLEnv:
         
     def reset(self):
         self.env = simpy.Environment()
-        self.rl_intf = RLInterface(self.env)
+        # total_tasks_hint 用于 build_state 里的进度类特征归一化
+        self.rl_intf = RLInterface(self.env, total_tasks_hint=50)
         self.datas = {}
         self.last_decision_time = 0.0
         self.last_step_id = None  # (task_id, agent_type) of the previously returned decision
@@ -588,17 +620,25 @@ class SimpyRLEnv:
             return None, 0, True, self.get_stats()
 
     def compute_per_step_rewards(self):
-        """episode 结束后调用:把每个任务的 credit 反向分发到它对应的 pre/sch 决策 step。
+        """episode 结束后调用:按 decision_history 顺序把 pre/sch 各自的 credit 取出。
         返回长度严格等于 len(decision_history),与训练侧 memory['rewards'] 一一对应。
         """
         rewards = []
-        used = set()
-        for key in self.rl_intf.decision_history:
-            r = self.rl_intf.task_credit.get(key, 0.0)
+        used_pre = set()
+        used_sch = set()
+        for task_id, agent_type in self.rl_intf.decision_history:
+            if agent_type == 'pre':
+                r = self.rl_intf.task_credit_pre.get(task_id, 0.0)
+                used_pre.add(task_id)
+            else:
+                r = self.rl_intf.task_credit_sch.get(task_id, 0.0)
+                used_sch.add(task_id)
             rewards.append(r)
-            used.add(key)
-        # 残余 credit(若 timeout 等导致部分任务未归功),累加到最后一个 step 上避免信号丢失
-        residual = sum(v for k, v in self.rl_intf.task_credit.items() if k not in used)
+        # 残余 credit(若 timeout 导致部分任务未归功),累加到最后一个 step 上避免信号丢失
+        residual = (
+            sum(v for k, v in self.rl_intf.task_credit_pre.items() if k not in used_pre)
+            + sum(v for k, v in self.rl_intf.task_credit_sch.items() if k not in used_sch)
+        )
         if rewards:
             rewards[-1] += residual
         return rewards

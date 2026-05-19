@@ -22,39 +22,45 @@ class ActorCritic(nn.Module):
     def __init__(self, state_dim, action_dim):
         super(ActorCritic, self).__init__()
         
-        # Shared feature extractor (Mimicking GNN embedding output)
-        self.feature_extractor = nn.Sequential(
-            layer_init(nn.Linear(state_dim, 64)),
+        # ---- Actor 分支 与 Critic 完全分离 ----
+        # 分离原因:共享特征提取器会让 critic 的 MSE 梯度实际上注入到 actor 特征中,
+        # 在上一版训练里可以看到 critic V(s) 到 ep500 后增量趋近零,带动 actor 特征也损坏。
+        self.actor_extractor = nn.Sequential(
+            layer_init(nn.Linear(state_dim, 128)),
             nn.Tanh(),
-            layer_init(nn.Linear(64, 64)),
+            layer_init(nn.Linear(128, 128)),
             nn.Tanh(),
         )
-        
         # Pre-Agent Actor — 输出 logits(不再加 Softmax),最后一层 gain=0.01 让初始分布接近均匀
         self.pre_actor = nn.Sequential(
-            layer_init(nn.Linear(64, 32)),
+            layer_init(nn.Linear(128, 64)),
             nn.Tanh(),
-            layer_init(nn.Linear(32, action_dim), std=0.01),
+            layer_init(nn.Linear(64, action_dim), std=0.01),
         )
-        
-        # Sch-Agent Actor
         self.sch_actor = nn.Sequential(
-            layer_init(nn.Linear(64, 32)),
+            layer_init(nn.Linear(128, 64)),
             nn.Tanh(),
-            layer_init(nn.Linear(32, action_dim), std=0.01),
+            layer_init(nn.Linear(64, action_dim), std=0.01),
         )
-        
-        # Centralized Critic — 输出层 gain=1.0
-        self.critic = nn.Sequential(
-            layer_init(nn.Linear(64, 32)),
+
+        # Critic 独立网络 + 加宽到 128,避免 critic collapse
+        self.critic_extractor = nn.Sequential(
+            layer_init(nn.Linear(state_dim, 128)),
             nn.Tanh(),
-            layer_init(nn.Linear(32, 1), std=1.0),
+            layer_init(nn.Linear(128, 128)),
+            nn.Tanh(),
+        )
+        self.critic = nn.Sequential(
+            layer_init(nn.Linear(128, 64)),
+            nn.Tanh(),
+            layer_init(nn.Linear(64, 1), std=1.0),
         )
 
     def forward(self, state):
-        x = self.feature_extractor(state)
+        actor_feat = self.actor_extractor(state)
+        critic_feat = self.critic_extractor(state)
         # 返回 logits(未做 softmax),由 Categorical(logits=...) 处理,数值更稳定
-        return self.pre_actor(x), self.sch_actor(x), self.critic(x)
+        return self.pre_actor(actor_feat), self.sch_actor(actor_feat), self.critic(critic_feat)
 
     def act(self, state, agent_type):
         state = torch.from_numpy(state).float().unsqueeze(0)
@@ -97,10 +103,42 @@ class ActorCritic(nn.Module):
             entropies[is_sch] = dist.entropy()
         return logprobs, values.squeeze(-1), entropies
 
+
+class RunningMeanStd:
+    """Welford 在线计算均值/方差 — 用于 reward 动态归一化。
+    保证 advantage 量级不随训练进度变化、critic target 也无需追赶不断变大的 reward。
+    """
+    def __init__(self, eps=1e-4):
+        self.mean = 0.0
+        self.var = 1.0
+        self.count = eps
+
+    def update(self, x):
+        x = np.asarray(x, dtype=np.float64)
+        if x.size == 0:
+            return
+        batch_mean = x.mean()
+        batch_var = x.var()
+        batch_count = x.size
+        delta = batch_mean - self.mean
+        tot_count = self.count + batch_count
+        new_mean = self.mean + delta * batch_count / tot_count
+        m_a = self.var * self.count
+        m_b = batch_var * batch_count
+        M2 = m_a + m_b + (delta ** 2) * self.count * batch_count / tot_count
+        new_var = M2 / tot_count
+        self.mean = float(new_mean)
+        self.var = float(new_var)
+        self.count = tot_count
+
+    @property
+    def std(self):
+        return float(np.sqrt(self.var)) + 1e-8
+
 class PPO:
-    def __init__(self, state_dim, action_dim, lr=3e-4, gamma=0.99, gae_lambda=0.95,
-                 eps_clip=0.2, entropy_coef=0.03, vf_coef=1.0, max_grad_norm=0.5,
-                 k_epochs=10):
+    def __init__(self, state_dim, action_dim, lr=5e-4, gamma=0.97, gae_lambda=0.95,
+                 eps_clip=0.2, entropy_coef=0.01, vf_coef=0.5, max_grad_norm=0.5,
+                 k_epochs=15, value_clip=0.2):
         self.policy = ActorCritic(state_dim, action_dim)
         self.optimizer = optim.Adam(self.policy.parameters(), lr=lr)
         self.policy_old = ActorCritic(state_dim, action_dim)
@@ -111,11 +149,15 @@ class PPO:
         self.gae_lambda = gae_lambda
         self.eps_clip = eps_clip
         self.entropy_coef = entropy_coef
+        self._init_entropy_coef = entropy_coef
         self.vf_coef = vf_coef
         self.max_grad_norm = max_grad_norm
         self.k_epochs = k_epochs
+        self.value_clip = value_clip
         # 学习率线性衰减(由训练 loop 调用 anneal_lr 设置)
         self._init_lr = lr
+        # reward 动态归一化
+        self.reward_rms = RunningMeanStd()
 
     def select_action(self, state, agent_type):
         with torch.no_grad():
@@ -128,6 +170,11 @@ class PPO:
         for g in self.optimizer.param_groups:
             g['lr'] = new_lr
 
+    def anneal_entropy(self, frac):
+        """frac: 当前剩余训练比例。后期降低熵促使策略收敛,不再挥霉。"""
+        # 从初始 1.0× 线性降到 0.1×,防止后期过强探索遮盖已学到的优势动作
+        self.entropy_coef = self._init_entropy_coef * (0.1 + 0.9 * frac)
+
     def update(self, memory):
         old_states = torch.stack(memory['states']).detach()
         old_actions = torch.cat(memory['actions']).detach()
@@ -136,22 +183,29 @@ class PPO:
         rewards = memory['rewards']
         is_terminals = memory['is_terminals']
 
+        # ---------- reward 动态归一化 ----------
+        # 根据近期 reward 的 std 缩放，使 advantage 量级不随训练漂移。
+        # 这也让 critic target 不会被极端 reward 拖动，避免上一版出现的 critic 学不到状态区分、只追均值问题。
+        self.reward_rms.update(np.asarray(rewards, dtype=np.float64))
+        rewards_norm = np.asarray(rewards, dtype=np.float32) / (self.reward_rms.std + 1e-8)
+
         # 用当前 critic 估计每个状态的 V(s),用于 GAE
         with torch.no_grad():
             _, _, old_values_t = self.policy_old.forward(old_states)
-            old_values = old_values_t.squeeze(-1).numpy()
+            old_values_t = old_values_t.squeeze(-1)
+            old_values = old_values_t.numpy()
 
         # ---------- 计算 GAE 优势 + return ----------
         # delta_t = r_t + gamma * V(s_{t+1}) * (1-done_t) - V(s_t)
         # A_t = delta_t + gamma * lambda * (1-done_t) * A_{t+1}
         # return_t = A_t + V(s_t)
-        T = len(rewards)
+        T = len(rewards_norm)
         advantages = np.zeros(T, dtype=np.float32)
         gae = 0.0
         for t in reversed(range(T)):
             next_value = 0.0 if (t == T - 1 or is_terminals[t]) else old_values[t + 1]
             next_nonterminal = 0.0 if is_terminals[t] else 1.0
-            delta = rewards[t] + self.gamma * next_value * next_nonterminal - old_values[t]
+            delta = rewards_norm[t] + self.gamma * next_value * next_nonterminal - old_values[t]
             gae = delta + self.gamma * self.gae_lambda * next_nonterminal * gae
             advantages[t] = gae
         returns = advantages + old_values
@@ -173,7 +227,12 @@ class PPO:
             surr2 = torch.clamp(ratios, 1 - self.eps_clip, 1 + self.eps_clip) * advantages_t
             
             policy_loss = -torch.min(surr1, surr2).mean()
-            value_loss = self.MseLoss(state_values, returns_t)
+            # ---- value loss clipping (PPO 经典改进,限制 critic 单次更新步长) ----
+            v_pred = state_values
+            v_pred_clipped = old_values_t + torch.clamp(v_pred - old_values_t, -self.value_clip, self.value_clip)
+            v_loss_unclipped = (v_pred - returns_t).pow(2)
+            v_loss_clipped = (v_pred_clipped - returns_t).pow(2)
+            value_loss = 0.5 * torch.max(v_loss_unclipped, v_loss_clipped).mean()
             entropy_bonus = dist_entropys.mean()
             
             loss = policy_loss + self.vf_coef * value_loss - self.entropy_coef * entropy_bonus
@@ -186,11 +245,13 @@ class PPO:
         self.policy_old.load_state_dict(self.policy.state_dict())
 
 def train(log_dir='logs'):
-    state_dim = 16
+    # 状态维度变为 20:
+    #   4 (task) + 12 (centers) + 4 (全局进度:sim_time, pending_adjust, pending_execute, done_ratio)
+    state_dim = 20
     action_dim = 6 # 6 compute centers
     
-    # gamma 用 0.99,因为现在 reward 是每步的稠密增量
-    ppo_agent = PPO(state_dim, action_dim, gamma=0.99)
+    # gamma 0.97 —— 缩短有效信用传播距离，减小“距离远的隐始 credit 干扰当前动作优势估计”的问题。
+    ppo_agent = PPO(state_dim, action_dim, gamma=0.97)
     
     epochs = 1000
     makespans = []
@@ -214,6 +275,8 @@ def train(log_dir='logs'):
         'c100_cpu', 'c100_mem', 'c200_cpu', 'c200_mem',
         'c300_cpu', 'c300_mem', 'c400_cpu', 'c400_mem',
         'c500_cpu', 'c500_mem', 'c600_cpu', 'c600_mem',
+        # 新增 4 列进度特征
+        'sim_time_n', 'pending_adjust', 'pending_execute', 'done_ratio',
         'done'
     ])
 
@@ -276,6 +339,7 @@ def train(log_dir='logs'):
                 state[4], state[5], state[6], state[7],
                 state[8], state[9], state[10], state[11],
                 state[12], state[13], state[14], state[15],
+                state[16], state[17], state[18], state[19],
                 int(done),
             ])
 
@@ -314,7 +378,7 @@ def train(log_dir='logs'):
         step_file.flush(); epoch_file.flush(); action_dist_file.flush()
         
         if (epoch + 1) % update_every == 0 and len(memory['states']) > 0:
-            # lr 衰减:前 70% epoch 保持初值让 critic 充分学习,后 30% 才线性衰减到 0
+            # lr / entropy 衰减:前 70% epoch 保持初值让 critic 充分学习,后 30% 才线性衰减到 0
             anneal_start = 0.7
             progress = epoch / float(epochs)
             if progress < anneal_start:
@@ -322,6 +386,7 @@ def train(log_dir='logs'):
             else:
                 frac = max((1.0 - progress) / (1.0 - anneal_start), 0.0)
             ppo_agent.anneal_lr(frac)
+            ppo_agent.anneal_entropy(frac)
             ppo_agent.update(memory)
             memory = {'states': [], 'actions': [], 'logprobs': [], 'rewards': [], 'is_terminals': [], 'agent_types': []}
             
