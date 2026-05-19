@@ -1,0 +1,621 @@
+import time
+import csv
+import random
+import simpy
+import numpy as np
+
+# 定义数据实体
+class Data:
+    def __init__(self, data_id, size):
+        self.data_id = data_id
+        self.size = size
+        self.centers = []
+        self.node = []
+
+# 定义算力中心实体
+class ComputeCenter:
+    def __init__(self, env, center_id, cpu_count, gpu_count, memory):
+        self.env = env
+        self.center_id = center_id
+        self.cpu_count = cpu_count
+        self.gpu_count = gpu_count
+        self.memory = memory
+        self.remaining_cpu_count = cpu_count
+        self.remaining_gpu_count = gpu_count
+        self.remaining_memory = memory
+        self.resource_released_event = env.event()
+
+    def release_resources(self, cpu, gpu, mem):
+        self.remaining_cpu_count += cpu
+        self.remaining_gpu_count += gpu
+        self.remaining_memory += mem
+        self.resource_released_event.succeed()
+        self.resource_released_event = self.env.event()
+
+# 定义网络链路实体
+class NetworkLink:
+    def __init__(self, link_id, from_center_id, to_center_id, bandwidth):
+        self.link_id = link_id
+        self.from_center_id = from_center_id
+        self.to_center_id = to_center_id
+        self.bandwidth = bandwidth
+        self.process_number = 0
+
+# 定义任务实体
+class Task:
+    def __init__(self, task_id, execution_time, resource_requirement, data_id, data_size, pretask):
+        self.task_id = task_id
+        self.submit_time = 0
+        self.end_time = 0
+        self.start_time = None
+        self.resource_requirement = resource_requirement
+        self.execution_time = execution_time
+        self.data_id = data_id
+        self.policy = []
+        self.data_size = data_size
+        self.compute_resource_id = None
+        self.pretask = pretask
+        self.trans_data = 0
+        self.entered_adjust_time = 0
+        self.entered_execute_time = 0
+
+class NetworkManager:
+    def __init__(self, env, links, datas):
+        self.env = env
+        self.links = links
+        self.datas = datas
+        self.active_transfers = []
+        env.process(self.run())
+
+    def run(self):
+        while True:
+            yield self.env.timeout(1)
+            completed = []
+            for transfer in self.active_transfers:
+                task = transfer['task']
+                t_type = transfer['type']
+                
+                if t_type == 'upload':
+                    # task.trans_data += 100000 * random.uniform(0.8, 1)
+                    # 去除随机抖动以降低环境方差，让 critic 能学到状态间的真实价值差异
+                    task.trans_data += 100000
+                    if task.trans_data >= task.data_size:
+                        data = Data(task.data_id, task.data_size)
+                        center = task.policy[0]
+                        data.node.append(center[:2])
+                        self.datas[task.data_id] = data
+                        task.trans_data = 0
+                        completed.append(transfer)
+                        
+                elif t_type in ['move', 'load']:
+                    link_id = transfer['link_id']
+                    if link_id is not None:
+                        link = self.links[link_id]
+                        bw = link.bandwidth
+                        pn = link.process_number
+                        if pn > 0:
+                            # task.trans_data += (bw / pn) * random.uniform(0.8, 1)
+                            task.trans_data += (bw / pn)
+                        if task.trans_data >= transfer['data_size']:
+                            if t_type == 'move':
+                                transfer['data'].node.append(transfer['node'])
+                            else:
+                                transfer['data'].centers.append(transfer['center'])
+                            link.process_number -= 1
+                            task.trans_data = 0
+                            completed.append(transfer)
+
+            for transfer in completed:
+                self.active_transfers.remove(transfer)
+                transfer['event'].succeed()
+
+    def add_upload(self, task):
+        event = self.env.event()
+        self.active_transfers.append({'task': task, 'type': 'upload', 'event': event})
+        return event
+
+    def add_move(self, task, data, node, link_id):
+        event = self.env.event()
+        if link_id is not None:
+            self.links[link_id].process_number += 1
+        self.active_transfers.append({
+            'task': task, 'type': 'move', 'data': data, 'node': node, 
+            'link_id': link_id, 'data_size': data.size, 'event': event
+        })
+        return event
+
+    def add_load(self, task, data, center, link_id):
+        event = self.env.event()
+        if link_id is not None:
+            self.links[link_id].process_number += 1
+        self.active_transfers.append({
+            'task': task, 'type': 'load', 'data': data, 'center': center, 
+            'link_id': link_id, 'data_size': data.size, 'event': event
+        })
+        return event
+
+
+def Is_data_in_node(datas, data_id, center):
+    node = center[:2]
+    if data_id not in datas:
+        return 3, None
+    data = datas[data_id]
+    if node in data.node:
+        if center in data.centers:
+            return 0, data
+        return 1, data
+    else:
+        return 2, data
+
+def find_links(links, f, t):
+    for value in links.values():
+        if value.from_center_id == f and value.to_center_id == t:
+            return value.link_id, value.bandwidth, value.process_number
+    return None, 0, 0
+
+def find_idle_link(links, nodes, des_node):
+    number = 5
+    id = None
+    band = 0
+    for node in nodes:
+        link_id, bandwidth, process_number = find_links(links, node, des_node)
+        if process_number < number:
+            number = process_number
+            id = link_id
+            band = bandwidth
+    return id, band, number
+
+def estimate_center(task, centers, full_tasks, links):
+    max_difference = float('-inf')
+    selected_center = None
+    for center in centers.values():
+        cpu_difference = center.remaining_cpu_count - task.resource_requirement['cpu']
+        gpu_difference = center.remaining_gpu_count - task.resource_requirement['gpu']
+        memory_difference = center.remaining_memory - task.resource_requirement['memory']
+        total_difference = cpu_difference + gpu_difference + memory_difference
+
+        c = center.center_id
+        n = c[:2]
+        link_id, bandwidth, process_number = find_links(links, c, n)
+        if total_difference > max_difference and process_number < 3:
+            max_difference = total_difference
+            selected_center = center.center_id
+    if selected_center == None:
+        selected_center = random.choice(list(centers.keys()))
+    return selected_center
+
+def estimate_center_data_exist(task, centers, full_tasks, des_center, des_node, links):
+    return estimate_center(task, centers, full_tasks, links)
+
+def estimate_data_upload_time(task, links):
+    center = task.policy[0]
+    node = center[:2]
+    bandwidth_first = 100000
+    link_id, bandwidth_second, process_number = find_links(links, node, center)
+    if process_number >= 5:
+        return 10 ** 20
+    time1 = task.data_size / (bandwidth_first * random.uniform(0.8, 1))
+    time2 = task.data_size / ((bandwidth_second/(process_number + 1)) * random.uniform(0.8, 1))
+    return time1 + time2
+
+def estimate_task_waiting_time(env, adjust_tasks, executing_tasks):
+    return 0
+
+def get_center_index(center_id):
+    return int(center_id) // 100 - 1
+
+class RLInterface:
+    def __init__(self, env):
+        self.env = env
+        self.request_queue = simpy.Store(env)
+        self.current_action_event = None
+        self.done = False
+        # 任务完成后写入 (task_id, 'pre'/'sch') -> credit 金额
+        self.task_credit = {}
+        # 顺序记录每次返回给 RL 的决策 (task_id, agent_type) — 训练侧用它把 credit 反向分发到 step
+        self.decision_history = []
+
+def build_state(task, centers, global_state, all_tasks):
+    # 对各特征做归一化,避免 logits 数量级爆炸导致 softmax 一开始就饱和
+    state = []
+    # [task_cpu, task_mem, task_data, task_dur]
+    state.extend([
+        task.resource_requirement['cpu'] / 1000.0,     # 任务 cpu (trace 最大 ~12846 → 截到 ~13)
+        task.resource_requirement['memory'] / 10.0,    # 任务 mem (trace 最大 ~6 → ~0.6)
+        task.data_size / 1e7,                          # 任务数据量 (trace 最大 ~5.5e7 → ~5.5)
+        task.execution_time / 100.0,                   # 执行时长 (trace 最大 ~144 → ~1.4)
+    ])
+    
+    # 6 个中心的剩余资源
+    for c in sorted(centers.keys()):
+        center = centers[c]
+        state.extend([
+            center.remaining_cpu_count / 2000.0,       # 中心 cpu (容量 500~2000 → 0~1)
+            center.remaining_memory / 20.0,            # 中心 mem (容量 10~20 → 0~1)
+        ])
+    return np.array(state, dtype=np.float32)
+
+def pre_schedule_decision_rl(env, task, datas, centers, links, global_state, tasks, rl_intf, method="RL"):
+    data_exist = False
+    if task.data_id in datas:
+        data_exist = True
+    
+    is_hotspot = task.data_size > 1000 # dummy hotspot trigger
+
+    if method == "RL" and is_hotspot:
+        state = build_state(task, centers, global_state, tasks)
+        action_event = env.event()
+        yield rl_intf.request_queue.put(('pre', state, task.task_id, action_event))
+        action = yield action_event
+        # action is index 0-5
+        center_id = list(sorted(centers.keys()))[action]
+        task.policy.append(center_id)
+        task.pre_agent_used = True  # 记录该任务的 pre 决策是 RL 做的,以便后续归功
+    elif method == "Heuristic":
+        center_id = estimate_center(task, centers, tasks, links)
+        task.policy.append(center_id)
+    else: # Rule
+        center_id = estimate_center(task, centers, tasks, links)
+        task.policy.append(center_id)
+
+    data_upload_time = estimate_data_upload_time(task, links)
+    task.policy.append('data_load') # simplified
+    
+def Generating_adjustment_rl(env, task, datas, centers, links, global_state, tasks, rl_intf, method="RL"):
+    if method == "RL":
+        state = build_state(task, centers, global_state, tasks)
+        action_event = env.event()
+        yield rl_intf.request_queue.put(('sch', state, task.task_id, action_event))
+        action = yield action_event
+        center_id = list(sorted(centers.keys()))[action]
+        task.policy[0] = center_id
+    elif method == "Heuristic":
+        center_id = random.choice(list(centers.keys()))
+        task.policy[0] = center_id
+    else:
+        center_id = estimate_center(task, centers, tasks, links)
+        task.policy[0] = center_id
+
+def wait_for_idle_link(env, links, nodes, des_node):
+    while True:
+        link_id, bw, pn = find_idle_link(links, nodes, des_node)
+        if pn < 5:
+            return link_id
+        yield env.timeout(1)
+
+def wait_for_idle_link_single(env, links, f, t):
+    while True:
+        link_id, bw, pn = find_links(links, f, t)
+        if pn < 5:
+            return link_id
+        yield env.timeout(1)
+
+def task_process(env, task, datas, centers, links, network_mgr, task_events, global_state, all_tasks, rl_intf, method):
+    task.submit_time = env.now
+    
+    yield env.process(pre_schedule_decision_rl(env, task, datas, centers, links, global_state, all_tasks, rl_intf, method))
+    
+    result, data = Is_data_in_node(datas, task.data_id, task.policy[0])
+    if result == 3:
+        yield network_mgr.add_upload(task)
+    elif result == 2:
+        node = task.policy[0][:2]
+        link_id = yield env.process(wait_for_idle_link(env, links, data.node, node))
+        yield network_mgr.add_move(task, data, node, link_id)
+    
+    result, data = Is_data_in_node(datas, task.data_id, task.policy[0])
+    if result == 1 and task.policy[1] == 'data_load':
+        center = task.policy[0]
+        node = center[:2]
+        link_id = yield env.process(wait_for_idle_link_single(env, links, center, node))
+        yield network_mgr.add_load(task, data, center, link_id)
+        
+    global_state['pending_adjust'].add(task)
+    task.entered_adjust_time = env.now
+    
+    if task.pretask and task.pretask[-1] != '0' and task.pretask[-1] != '':
+        for pre_id in task.pretask:
+            if pre_id in task_events:
+                yield task_events[pre_id]
+                
+    yield env.process(Generating_adjustment_rl(env, task, datas, centers, links, global_state, all_tasks, rl_intf, method))
+    global_state['pending_adjust'].remove(task)
+    
+    flag, data = Is_data_in_node(datas, task.data_id, task.policy[0])
+    if flag == 2:
+        node = task.policy[0][:2]
+        link_id = yield env.process(wait_for_idle_link(env, links, data.node, node))
+        yield network_mgr.add_move(task, data, node, link_id)
+    elif flag == 1:
+        center = task.policy[0]
+        node = center[:2]
+        link_id = yield env.process(wait_for_idle_link_single(env, links, center, node))
+        yield network_mgr.add_load(task, data, center, link_id)
+        
+    global_state['pending_execute'].add(task)
+    task.entered_execute_time = env.now
+    
+    center = centers[task.policy[0]]
+    # Ensure task doesn't require more than center's max capacity to prevent deadlock
+    if task.resource_requirement['cpu'] > center.cpu_count:
+        task.resource_requirement['cpu'] = center.cpu_count
+    if task.resource_requirement['gpu'] > center.gpu_count:
+        task.resource_requirement['gpu'] = center.gpu_count
+    if task.resource_requirement['memory'] > center.memory:
+        task.resource_requirement['memory'] = center.memory
+        
+    while True:
+        if center.remaining_cpu_count >= task.resource_requirement['cpu'] and \
+           center.remaining_gpu_count >= task.resource_requirement['gpu'] and \
+           center.remaining_memory >= task.resource_requirement['memory']:
+            
+            center.remaining_cpu_count -= task.resource_requirement['cpu']
+            center.remaining_gpu_count -= task.resource_requirement['gpu']
+            center.remaining_memory -= task.resource_requirement['memory']
+            break
+        else:
+            yield center.resource_released_event
+            
+    global_state['pending_execute'].remove(task)
+    
+    task.start_time = env.now
+    task.compute_resource_id = task.policy[0]
+    
+    yield env.timeout(task.execution_time)
+    
+    center.release_resources(
+        task.resource_requirement['cpu'],
+        task.resource_requirement['gpu'],
+        task.resource_requirement['memory']
+    )
+    
+    task.end_time = env.now
+    
+    # === per-task reward shaping ===
+    # 任务完成后,把该任务的完整生命周期耗时记到 task_credit,
+    # 之后训练侧再按 decision_history 把 credit 准确归功到对应的 step。
+    if method == "RL":
+        duration = task.end_time - task.submit_time
+        # /5000 让单个任务的 credit ~ -1 量级,整 episode 总和 ~ -50 ~ -200,
+        # 与 critic 输出量级匹配,既不太小被噪声淹没,也不太大让 critic 拟合不上。
+        credit = -duration / 5000.0
+        if getattr(task, 'pre_agent_used', False):
+            rl_intf.task_credit[(task.task_id, 'pre')] = (
+                rl_intf.task_credit.get((task.task_id, 'pre'), 0.0) + credit
+            )
+        rl_intf.task_credit[(task.task_id, 'sch')] = (
+            rl_intf.task_credit.get((task.task_id, 'sch'), 0.0) + credit
+        )
+    
+    if task.task_id in task_events:
+        task_events[task.task_id].succeed()
+
+def task_generator(env, remaining_tasks, datas, centers, links, network_mgr, task_events, global_state, all_tasks, rl_intf, method):
+    while remaining_tasks:
+        yield env.timeout(100)
+        raw_task = remaining_tasks.pop(0)
+        
+        task_id = raw_task['task_id']
+        num_cpu = float(raw_task['plan_cpu'])
+        num_memory = float(raw_task['plan_mem'])
+        execution_time = int(float(raw_task['end_time'])) - int(float(raw_task['start_time'])) 
+        data_id = raw_task['data_id']
+        data_size = int(raw_task['data_size'])
+        pretask = raw_task['pretask']
+        if pretask == '[]' or pretask == '':
+            pretask = []
+        else:
+            pretask = [str(x) for x in pretask[1:-1].split(", ")]
+            
+        task = Task(task_id, execution_time, {'cpu': num_cpu, 'gpu': 0, 'memory': num_memory, 'mlu': 0, 'dcu': 0}, data_id, data_size, pretask)
+        all_tasks.append(task)
+        if task.task_id not in task_events:
+            task_events[task.task_id] = env.event()
+            
+        env.process(task_process(env, task, datas, centers, links, network_mgr, task_events, global_state, all_tasks, rl_intf, method))
+
+class DummyCenter:
+    def __init__(self, center_id, cpu_count, gpu_count, memory):
+        self.center_id = center_id
+        self.cpu_count = cpu_count
+        self.gpu_count = gpu_count
+        self.memory = memory
+
+class SimpyRLEnv:
+    def __init__(self, method="RL"):
+        self.method = method
+        self.env = None
+        
+    def reset(self):
+        self.env = simpy.Environment()
+        self.rl_intf = RLInterface(self.env)
+        self.datas = {}
+        self.last_decision_time = 0.0
+        self.last_step_id = None  # (task_id, agent_type) of the previously returned decision
+        
+        # centers_dict = {
+        #     '100': DummyCenter('100', 15000, 1000, 10000), 
+        #     '200': DummyCenter('200', 8000, 500, 8000), 
+        #     '300': DummyCenter('300', 5000, 300, 5000),
+        #     '400': DummyCenter('400', 15000, 1000, 10000), 
+        #     '500': DummyCenter('500', 15000, 1000, 10000), 
+        #     '600': DummyCenter('600', 15000, 1000, 10000)
+        # }
+        # 资源配置说明:
+        #   - trace 中 plan_cpu 最大 12846,平均 351,需要中心容量足够大且有梯度差异
+        #   - plan_mem 最大 5.9,所以 mem 设小一些即可,主要在 cpu 上形成竞争
+        #   - 100/400 大中心、500/600 中等、200/300 小中心,形成明显的"快/慢"梯度
+        centers_dict = {
+            '100': DummyCenter('100', 2000, 10, 20),
+            '200': DummyCenter('200', 800,  50, 10),
+            '300': DummyCenter('300', 500,  30, 10),
+            '400': DummyCenter('400', 2000, 10, 20),
+            '500': DummyCenter('500', 1500, 10, 20),
+            '600': DummyCenter('600', 1500, 10, 20),
+        }
+        links_dict = {
+            '1':NetworkLink('1', '10', '100', 300000), 
+            '2':NetworkLink('2', '20', '200', 300000), 
+            '3':NetworkLink('3', '30', '300', 300000), 
+            '4':NetworkLink('4', '40', '400', 300000),
+            '5':NetworkLink('5', '50', '500', 300000),
+            '6':NetworkLink('6', '60', '600', 300000),
+            '7':NetworkLink('7', '10', '20', 125000),
+            '8':NetworkLink('8', '20', '30', 125000),
+            '9':NetworkLink('9', '30', '10', 125000),
+            '10':NetworkLink('10', '40', '50', 125000),
+            '11':NetworkLink('11', '50', '60', 125000),
+            '12':NetworkLink('12', '60', '40', 125000),
+            '13':NetworkLink('13', '10', '40', 10000),
+            '14':NetworkLink('14', '20', '40', 10000),
+            '15':NetworkLink('15', '30', '40', 10000),
+            '16':NetworkLink('16', '10', '50', 10000),
+            '17':NetworkLink('17', '20', '50', 10000),
+            '18':NetworkLink('18', '30', '50', 10000),
+            '19':NetworkLink('19', '10', '60', 10000),
+            '20':NetworkLink('20', '20', '60', 10000),
+            '21':NetworkLink('21', '30', '60', 10000),
+            '101':NetworkLink('101', '100', '10', 300000), 
+            '102':NetworkLink('102', '200', '20', 300000), 
+            '103':NetworkLink('103', '300', '30', 300000), 
+            '104':NetworkLink('104', '400', '40', 300000),
+            '105':NetworkLink('105', '500', '50', 300000),
+            '106':NetworkLink('106', '600', '60', 300000),
+            '107':NetworkLink('107', '20', '10', 125000),
+            '108':NetworkLink('108', '30', '20', 125000),
+            '109':NetworkLink('109', '10', '30', 125000),
+            '110':NetworkLink('110', '50', '40', 125000),
+            '111':NetworkLink('111', '60', '50', 125000),
+            '112':NetworkLink('112', '40', '60', 125000),
+            '113':NetworkLink('113', '40', '10', 10000),
+            '114':NetworkLink('114', '40', '20', 10000),
+            '115':NetworkLink('115', '40', '30', 10000),
+            '116':NetworkLink('116', '50', '10', 10000),
+            '117':NetworkLink('117', '50', '20', 10000),
+            '118':NetworkLink('118', '50', '30', 10000),
+            '119':NetworkLink('119', '60', '10', 10000),
+            '120':NetworkLink('120', '60', '20', 10000),
+            '121':NetworkLink('121', '60', '30', 10000),
+        }
+        
+        self.centers = {}
+        for cid, c in centers_dict.items():
+            self.centers[cid] = ComputeCenter(self.env, c.center_id, c.cpu_count, c.gpu_count, c.memory)
+            
+        self.global_state = {'pending_adjust': set(), 'pending_execute': set()}
+        self.task_events = {}
+        self.all_tasks = []
+        self.network_mgr = NetworkManager(self.env, links_dict, self.datas)
+        
+        tasks, remaining_tasks = self.read_tasks_from_csv('trace50.csv', num_tasks=50)
+        
+        for task in tasks:
+            self.all_tasks.append(task)
+            self.task_events[task.task_id] = self.env.event()
+            self.env.process(task_process(self.env, task, self.datas, self.centers, links_dict, self.network_mgr, self.task_events, self.global_state, self.all_tasks, self.rl_intf, self.method))
+            
+        self.env.process(task_generator(self.env, remaining_tasks, self.datas, self.centers, links_dict, self.network_mgr, self.task_events, self.global_state, self.all_tasks, self.rl_intf, self.method))
+        
+        self.all_done_event = self.env.event()
+        def monitor(env):
+            while True:
+                yield env.timeout(10)
+                if not remaining_tasks:
+                    if len(self.all_tasks) == 0 or all(t.end_time > 0 for t in self.all_tasks):
+                        self.all_done_event.succeed()
+                        break
+        self.env.process(monitor(self.env))
+        
+        return self._step_env()
+
+    def read_tasks_from_csv(self, file_path, num_tasks):
+        tasks = []
+        try:
+            with open(file_path, newline='', encoding='utf-8-sig') as csvfile:
+                remaining_tasks = list(csv.DictReader(csvfile))
+                indices_to_remove = []
+                for i, row in enumerate(remaining_tasks):
+                    if i >= num_tasks:
+                        break
+                    task_id = row['task_id']
+                    num_cpu = float(row['plan_cpu'])
+                    num_memory = float(row['plan_mem'])
+                    execution_time = int(float(row['end_time'])) - int(float(row['start_time'])) 
+                    data_id = row['data_id']
+                    data_size = int(row['data_size'])
+                    pretask = row['pretask']
+                    if pretask == '[]' or pretask == '':
+                        pretask = []
+                    else:
+                        pretask = [str(x) for x in pretask[1:-1].split(", ")]
+                    task = Task(task_id, execution_time, {'cpu': num_cpu, 'gpu': 0,'memory': num_memory, 'mlu': 0, 'dcu': 0}, data_id, data_size, pretask)
+                    tasks.append(task)
+                    indices_to_remove.append(i)
+                for index in sorted(indices_to_remove, reverse=True):
+                    del remaining_tasks[index]
+            return tasks, remaining_tasks
+        except FileNotFoundError:
+            return [], []
+
+    def _step_env(self):
+        try:
+            # Run until next decision or simulation ends or max time reached
+            get_event = self.rl_intf.request_queue.get()
+            timeout_event = self.env.timeout(10000000) # 10M sim ticks max
+            events_to_wait = [get_event, self.all_done_event, timeout_event]
+            result = self.env.run(until=simpy.events.AnyOf(self.env, events_to_wait))
+
+            # 注意:本函数总是返回 reward=0,真实 per-step reward 在 episode 结束后由
+            # compute_per_step_rewards() 根据 task_credit + decision_history 一次性反向填回。
+            if self.all_done_event in result or timeout_event in result:
+                self.rl_intf.done = True
+                stats = self.get_stats()
+                if timeout_event in result:
+                    stats['makespan'] = 10000000 # Penalize max timeout
+                return None, 0.0, True, stats
+
+            # The event triggered was request_queue.get()
+            req = result[get_event]
+            agent_type, state, task_id, action_event = req
+            self.rl_intf.current_action_event = action_event
+            # 记录本次决策(顺序与训练侧 memory 中的 step 索引严格对齐)
+            self.rl_intf.decision_history.append((task_id, agent_type))
+            self.last_decision_time = self.env.now
+            return (agent_type, state, task_id), 0.0, False, {}
+        except Exception as e:
+            print("SimPy error:", e)
+            self.rl_intf.done = True
+            return None, 0, True, self.get_stats()
+
+    def compute_per_step_rewards(self):
+        """episode 结束后调用:把每个任务的 credit 反向分发到它对应的 pre/sch 决策 step。
+        返回长度严格等于 len(decision_history),与训练侧 memory['rewards'] 一一对应。
+        """
+        rewards = []
+        used = set()
+        for key in self.rl_intf.decision_history:
+            r = self.rl_intf.task_credit.get(key, 0.0)
+            rewards.append(r)
+            used.add(key)
+        # 残余 credit(若 timeout 等导致部分任务未归功),累加到最后一个 step 上避免信号丢失
+        residual = sum(v for k, v in self.rl_intf.task_credit.items() if k not in used)
+        if rewards:
+            rewards[-1] += residual
+        return rewards
+
+    def step(self, action):
+        if not self.rl_intf.done and self.rl_intf.current_action_event:
+            self.rl_intf.current_action_event.succeed(action)
+            self.rl_intf.current_action_event = None
+        return self._step_env()
+
+    def get_stats(self):
+        All_Time = []
+        for task in self.all_tasks:
+            duration_time = task.end_time - task.submit_time
+            if duration_time > 0:
+                All_Time.append(duration_time)
+        makespan = max([t.end_time for t in self.all_tasks]) if self.all_tasks else 0
+        avg_time = sum(All_Time) / len(All_Time) if All_Time else 0
+        return {'makespan': makespan, 'avg_time': avg_time}
+
