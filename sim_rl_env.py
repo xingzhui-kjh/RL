@@ -205,7 +205,7 @@ def get_center_index(center_id):
     return int(center_id) // 100 - 1
 
 class RLInterface:
-    def __init__(self, env, total_tasks_hint=50):
+    def __init__(self, env, total_tasks_hint=50, state_mode: str = 'flat'):
         self.env = env
         self.request_queue = simpy.Store(env)
         self.current_action_event = None
@@ -219,6 +219,9 @@ class RLInterface:
         self.decision_history = []
         # 暴露给 build_state 用,用于计算仿真进度类特征
         self.total_tasks_hint = max(total_tasks_hint, 1)
+        # 状态模式: 'flat' -> 20 维向量 (MLP-PPO); 'graph' -> 异构图 dict (HGNN-PPO)
+        assert state_mode in ('flat', 'graph'), f"unknown state_mode={state_mode}"
+        self.state_mode = state_mode
 
 def build_state(task, centers, global_state, all_tasks, env=None, rl_intf=None,
                 total_tasks=50, sim_time_scale=10000.0):
@@ -259,6 +262,138 @@ def build_state(task, centers, global_state, all_tasks, env=None, rl_intf=None,
     ])
     return np.array(state, dtype=np.float32)
 
+
+# ============================================================
+#   build_graph_state: 给 HGNN 用的异构图状态
+# ============================================================
+TASK_FEAT_DIM = 8       # [cpu, mem, data, dur, is_focal, is_done, is_pretask_of_focal, is_pending]
+CENTER_FEAT_DIM = 4     # [remaining_cpu_n, remaining_mem_n, cap_cpu_n, cap_mem_n]
+T_MAX = 16              # 图中 task 节点数上限,不足补零
+
+
+def _network_link_matrix(centers, links):
+    """构造 C×C 邻接矩阵: cc[i, j] = 1 表示 center i 可以连到 center j.
+
+    本仿真里所有 center 都可达 (多跳网络),因此我们用全连接矩阵;
+    HGNN 的 multi-head attention 会自动学到哪些中心对当前决策更重要。
+    """
+    C = len(centers)
+    return np.ones((C, C), dtype=np.float32)
+
+
+def build_graph_state(focal_task, centers, links, global_state, all_tasks, env, rl_intf,
+                      sim_time_scale: float = 10000.0,
+                      t_max: int = T_MAX):
+    """构造异构图状态.
+
+    返回 dict:
+      task_feat   : (T_MAX, TASK_FEAT_DIM)  -- focal 恒为 index 0
+      center_feat : (C, CENTER_FEAT_DIM)
+      valid_task  : (T_MAX,)                -- 1 表示真实 task, 0 表示 padding
+      masks: dict
+        tt: (T_MAX, T_MAX)  task <- task (前驱依赖 + self-loop)
+        tc: (T_MAX, C)      task <- center (valid task 行全 1, 其余 0)
+        ct: (C, T_MAX)      center <- task (valid task 列全 1, 其余 0)
+        cc: (C, C)          center <- center (网络拓扑 + self-loop)
+    """
+    center_ids = list(sorted(centers.keys()))
+    C = len(center_ids)
+    cap_cpu = {cid: max(centers[cid].cpu_count, 1.0) for cid in center_ids}
+    cap_mem = {cid: max(centers[cid].memory, 1.0) for cid in center_ids}
+
+    # ---------- 选 task 节点: focal + 前驱 + pending ----------
+    chosen_ids = [focal_task.task_id]
+    seen = {focal_task.task_id}
+    # 1) focal 的前驱
+    if focal_task.pretask:
+        for pre_id in focal_task.pretask:
+            if pre_id and pre_id != '0' and pre_id not in seen:
+                chosen_ids.append(pre_id)
+                seen.add(pre_id)
+                if len(chosen_ids) >= t_max:
+                    break
+    # 2) 当前 pending 的任务 (避免重复加入 focal/前驱)
+    pending = list(global_state.get('pending_adjust', ())) + list(global_state.get('pending_execute', ()))
+    pending_sorted = sorted(pending, key=lambda t: (t.submit_time, t.task_id))
+    for t in pending_sorted:
+        if t.task_id not in seen:
+            chosen_ids.append(t.task_id)
+            seen.add(t.task_id)
+            if len(chosen_ids) >= t_max:
+                break
+    # 3) 再用近期已提交但未在 pending 列表里的任务填充
+    if len(chosen_ids) < t_max:
+        for t in all_tasks:
+            if t.task_id not in seen:
+                chosen_ids.append(t.task_id)
+                seen.add(t.task_id)
+                if len(chosen_ids) >= t_max:
+                    break
+
+    id_to_task = {t.task_id: t for t in all_tasks}
+    pretask_lookup = {tid: set([p for p in id_to_task[tid].pretask
+                                if p and p != '0']) if tid in id_to_task else set()
+                      for tid in chosen_ids}
+
+    # ---------- task_feat ----------
+    task_feat = np.zeros((t_max, TASK_FEAT_DIM), dtype=np.float32)
+    valid_task = np.zeros((t_max,), dtype=np.float32)
+    focal_pretask_set = pretask_lookup.get(focal_task.task_id, set())
+    pending_set = set(t.task_id for t in pending_sorted)
+    for i, tid in enumerate(chosen_ids):
+        t = id_to_task.get(tid)
+        if t is None:
+            continue
+        valid_task[i] = 1.0
+        task_feat[i, 0] = t.resource_requirement['cpu'] / 1000.0
+        task_feat[i, 1] = t.resource_requirement['memory'] / 10.0
+        task_feat[i, 2] = t.data_size / 1e7
+        task_feat[i, 3] = t.execution_time / 100.0
+        task_feat[i, 4] = 1.0 if i == 0 else 0.0
+        task_feat[i, 5] = 1.0 if getattr(t, 'end_time', 0) > 0 else 0.0
+        task_feat[i, 6] = 1.0 if tid in focal_pretask_set else 0.0
+        task_feat[i, 7] = 1.0 if tid in pending_set else 0.0
+
+    # ---------- center_feat ----------
+    center_feat = np.zeros((C, CENTER_FEAT_DIM), dtype=np.float32)
+    for c, cid in enumerate(center_ids):
+        cen = centers[cid]
+        center_feat[c, 0] = cen.remaining_cpu_count / 2000.0
+        center_feat[c, 1] = cen.remaining_memory / 20.0
+        center_feat[c, 2] = cap_cpu[cid] / 2000.0
+        center_feat[c, 3] = cap_mem[cid] / 20.0
+
+    # ---------- masks ----------
+    # tt: target i 接收来源 j (j 是 i 的前驱) + self-loop
+    tt = np.zeros((t_max, t_max), dtype=np.float32)
+    id_to_idx = {tid: i for i, tid in enumerate(chosen_ids)}
+    for i, tid in enumerate(chosen_ids):
+        tt[i, i] = 1.0  # self-loop
+        for pre_id in pretask_lookup.get(tid, set()):
+            if pre_id in id_to_idx:
+                j = id_to_idx[pre_id]
+                tt[i, j] = 1.0
+    # tc: task i 接收来自 center c (valid task 才接收)
+    tc = np.zeros((t_max, C), dtype=np.float32)
+    for i in range(t_max):
+        if valid_task[i] > 0:
+            tc[i, :] = 1.0
+    # ct: center c 接收来自 task i
+    ct = np.zeros((C, t_max), dtype=np.float32)
+    for i in range(t_max):
+        if valid_task[i] > 0:
+            ct[:, i] = 1.0
+    # cc: 网络链路
+    cc = _network_link_matrix(centers, links)
+
+    # ---------- 额外: 在 task_feat 里也写一份 sim 进度 (可选: 这里在 focal 行最后一维兼用,但保持设计简洁,不加)
+    return {
+        'task_feat': task_feat,
+        'center_feat': center_feat,
+        'valid_task': valid_task,
+        'masks': {'tt': tt, 'tc': tc, 'ct': ct, 'cc': cc},
+    }
+
 def pre_schedule_decision_rl(env, task, datas, centers, links, global_state, tasks, rl_intf, method="RL"):
     data_exist = False
     if task.data_id in datas:
@@ -267,9 +402,12 @@ def pre_schedule_decision_rl(env, task, datas, centers, links, global_state, tas
     is_hotspot = task.data_size > 1000 # dummy hotspot trigger
 
     if method == "RL" and is_hotspot:
-        state = build_state(task, centers, global_state, tasks,
-                            env=env, rl_intf=rl_intf,
-                            total_tasks=rl_intf.total_tasks_hint)
+        if getattr(rl_intf, 'state_mode', 'flat') == 'graph':
+            state = build_graph_state(task, centers, links, global_state, tasks, env, rl_intf)
+        else:
+            state = build_state(task, centers, global_state, tasks,
+                                env=env, rl_intf=rl_intf,
+                                total_tasks=rl_intf.total_tasks_hint)
         action_event = env.event()
         yield rl_intf.request_queue.put(('pre', state, task.task_id, action_event))
         action = yield action_event
@@ -289,9 +427,12 @@ def pre_schedule_decision_rl(env, task, datas, centers, links, global_state, tas
     
 def Generating_adjustment_rl(env, task, datas, centers, links, global_state, tasks, rl_intf, method="RL"):
     if method == "RL":
-        state = build_state(task, centers, global_state, tasks,
-                            env=env, rl_intf=rl_intf,
-                            total_tasks=rl_intf.total_tasks_hint)
+        if getattr(rl_intf, 'state_mode', 'flat') == 'graph':
+            state = build_graph_state(task, centers, links, global_state, tasks, env, rl_intf)
+        else:
+            state = build_state(task, centers, global_state, tasks,
+                                env=env, rl_intf=rl_intf,
+                                total_tasks=rl_intf.total_tasks_hint)
         action_event = env.event()
         yield rl_intf.request_queue.put(('sch', state, task.task_id, action_event))
         action = yield action_event
@@ -453,14 +594,15 @@ class DummyCenter:
         self.memory = memory
 
 class SimpyRLEnv:
-    def __init__(self, method="RL"):
+    def __init__(self, method="RL", state_mode: str = 'flat'):
         self.method = method
+        self.state_mode = state_mode
         self.env = None
         
     def reset(self):
         self.env = simpy.Environment()
         # total_tasks_hint 用于 build_state 里的进度类特征归一化
-        self.rl_intf = RLInterface(self.env, total_tasks_hint=50)
+        self.rl_intf = RLInterface(self.env, total_tasks_hint=50, state_mode=self.state_mode)
         self.datas = {}
         self.last_decision_time = 0.0
         self.last_step_id = None  # (task_id, agent_type) of the previously returned decision

@@ -244,7 +244,7 @@ class PPO:
             
         self.policy_old.load_state_dict(self.policy.state_dict())
 
-def train(log_dir='logs'):
+def train(log_dir='logs', epochs=1000):
     # 状态维度变为 20:
     #   4 (task) + 12 (centers) + 4 (全局进度:sim_time, pending_adjust, pending_execute, done_ratio)
     state_dim = 20
@@ -252,8 +252,6 @@ def train(log_dir='logs'):
     
     # gamma 0.97 —— 缩短有效信用传播距离，减小“距离远的隐始 credit 干扰当前动作优势估计”的问题。
     ppo_agent = PPO(state_dim, action_dim, gamma=0.97)
-    
-    epochs = 1000
     makespans = []
     
     memory = {'states': [], 'actions': [], 'logprobs': [], 'rewards': [], 'is_terminals': [], 'agent_types': []}
